@@ -37,6 +37,8 @@ BANNED_WORDS = [w.strip() for w in os.getenv("BANNED_WORDS", "").split(",") if w
 BANNER_PATH = os.path.join(os.path.dirname(__file__), "assets", "banner.png")
 EMBED_COLOR = 0xC8402E
 MAX_ICON_BYTES = 256 * 1024
+# أقصى عدد أشخاص بالرتبة الواحدة (شامل صاحب الاشتراك): 3 = المشترك + شخصين
+MAX_ROLE_MEMBERS = int(os.getenv("MAX_ROLE_MEMBERS", "3"))
 
 DURATIONS = [
     ("أسبوع", 7),
