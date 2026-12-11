@@ -33,8 +33,6 @@ def build_panel_message() -> tuple[discord.Embed, discord.File]:
         description=(
             "**لوحة التحكم بالرتب الخاصة**\n"
             "من الأزرار بالأسفل تقدر تخصص رتبتك الخاصة.\n"
-            f"الحد الأقصى لأعضاء الرتبة: **{config.MAX_ROLE_MEMBERS}** (شامل أنت).\n"
-            "*(للمشتركين فقط)*"
         ),
         color=config.EMBED_COLOR,
     )
