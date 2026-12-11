@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 from datetime import timedelta
 from typing import Optional
 
@@ -15,6 +17,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("subs-bot")
 
 GUILD = discord.Object(id=config.GUILD_ID)
+# روم اللوحة: أي رسالة تنرسل فيه (من غير البوت والأدمن) تنحذف. حطه بـ Railway باسم PANEL_CHANNEL_ID
+_panel_ch = os.getenv("PANEL_CHANNEL_ID", "").strip()
+PANEL_CHANNEL_ID = int(_panel_ch) if _panel_ch.isdigit() else None
 GREEN, BLUE, RED = 0x2ECC71, 0x3498DB, 0xE74C3C
 
 EXPIRED_DM = (
@@ -45,6 +50,22 @@ class SubscriptionBot(discord.Client):
     async def on_ready(self):
         log.info("Logged in as %s (%s)", self.user, self.user.id)
 
+    # حذف أي رسالة بروم اللوحة (بما فيها الصورة/الإيموجي بعد ما البوت يقراها)
+    async def on_message(self, message: discord.Message):
+        if (
+            PANEL_CHANNEL_ID is None
+            or message.guild is None
+            or message.channel.id != PANEL_CHANNEL_ID
+            or message.author.bot
+            or (isinstance(message.author, discord.Member) and message.author.guild_permissions.administrator)
+        ):
+            return
+        await asyncio.sleep(1.5)  # نعطي panel.py وقت يقرا الصورة قبل الحذف
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+
     # إذا رجع المشترك للسيرفر نرجع له رتبته
     async def on_member_join(self, member: discord.Member):
         if member.guild.id != config.GUILD_ID:
@@ -74,13 +95,12 @@ class SubscriptionBot(discord.Client):
     async def _before_expiry(self):
         await self.wait_until_ready()
 
-    async def expire_subscription(self, sub, *, expired: bool = True):
-        """expired=True: انتهاء طبيعي (يرسل رسالة خاص). expired=False: إلغاء يدوي من الإدارة."""
+    async def expire_subscription(self, sub):
         guild = self.get_guild(config.GUILD_ID)
         if guild is None:
             return
         user_id = sub["user_id"]
-        reason = "انتهاء الاشتراك" if expired else "إلغاء الاشتراك"
+        reason = "انتهاء الاشتراك"
         role = guild.get_role(sub["role_id"])
         role_name = role.name if role else sub["role_name"]
         member = guild.get_member(user_id)
@@ -132,14 +152,12 @@ class SubscriptionBot(discord.Client):
             except discord.HTTPException:
                 user = None
         if user:
-            if expired:
-                try:
-                    await user.send(EXPIRED_DM)
-                except discord.HTTPException:
-                    pass  # الخاص مسكّر
-            title, text = ("⌛ انتهاء اشتراك", "انتهى الاشتراك") if expired else ("🗑️ إلغاء اشتراك", "تم إلغاء الاشتراك")
-            await self.send_log(title, RED, user, role_name, text)
-        log.info("subscription %s for %s", "expired" if expired else "removed", user_id)
+            try:
+                await user.send(EXPIRED_DM)
+            except discord.HTTPException:
+                pass  # الخاص مسكّر
+            await self.send_log("⌛ انتهاء اشتراك", RED, user, role_name, "انتهى الاشتراك")
+        log.info("subscription expired for %s", user_id)
 
     # ------------------------------------------------------------ log
     async def send_log(self, title: str, color: int, user: discord.abc.User, role_name: str, duration_text: str):
@@ -317,19 +335,6 @@ async def renew_sub(
     embed.add_field(name="ينتهي الآن", value=period_text(new_expiry), inline=False)
     await interaction.followup.send(embed=embed)
     await bot.send_log("🔄 تجديد اشتراك", BLUE, member, role.name, f"{label} (إضافة)\nينتهي: {period_text(new_expiry)}")
-
-
-# ---------------------------------------------------------------- /remove_sub
-@bot.tree.command(name="remove_sub", description="إلغاء اشتراك شخص وسحب رتبته", guild=GUILD)
-@app_commands.describe(member="الشخص")
-@app_commands.check(staff_only)
-async def remove_sub(interaction: discord.Interaction, member: discord.Member):
-    sub = await bot.db.get(member.id)
-    if sub is None:
-        return await interaction.response.send_message(f"❌ {member.mention} ما عنده اشتراك فعال.", ephemeral=True)
-    await interaction.response.defer()
-    await bot.expire_subscription(sub, expired=False)
-    await interaction.followup.send(f"✅ تم إلغاء اشتراك {member.mention} وسحب الرتبة منه ومن كل اللي أضافهم.")
 
 
 # ---------------------------------------------------------------- /roles_panel
