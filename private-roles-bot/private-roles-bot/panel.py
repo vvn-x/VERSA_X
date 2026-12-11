@@ -1,8 +1,7 @@
 import asyncio
 import logging
-import re
+from collections import defaultdict
 
-import aiohttp
 import discord
 import emoji as emoji_lib
 
@@ -11,19 +10,20 @@ from utils import contains_banned, utcnow
 
 log = logging.getLogger("subs-bot.panel")
 
+# قفل لكل (عملية، مستخدم) عشان الضغط المتكرر السريع ما يتجاوز الحد أو يسوي رومات مكررة
+_locks: defaultdict[tuple[str, int], asyncio.Lock] = defaultdict(asyncio.Lock)
+
 # action -> (label, emoji, style, row)  — كل الأزرار بلون واحد (رمادي داكن) وبدون إيموجي
 _STYLE = discord.ButtonStyle.secondary
 ACTIONS = {
-    # السطر 0: الرتبة + الأيقونة
     "rename":      ("تغيير اسم الرتبة",       None, _STYLE, 0),
     "members":     ("إضافة أو إزالة شخص",     None, _STYLE, 0),
-    "add_icon":    ("إضافة أيقونة",           None, _STYLE, 0),
-    "remove_icon": ("إزالة الأيقونة",         None, _STYLE, 0),
-    # السطر 1: الروم الصوتي + مدة الاشتراك
-    "create_vc":   ("إنشاء روم صوتي",         None, _STYLE, 1),
-    "rename_vc":   ("تغيير اسم الروم الصوتي", None, _STYLE, 1),
-    "delete_vc":   ("إزالة الروم الصوتي",     None, _STYLE, 1),
-    "duration":    ("مدة الاشتراك",           None, _STYLE, 1),
+    "duration":    ("مدة الاشتراك",           None, _STYLE, 0),
+    "add_icon":    ("إضافة أيقونة",           None, _STYLE, 1),
+    "remove_icon": ("إزالة الأيقونة",         None, _STYLE, 1),
+    "create_vc":   ("إنشاء روم صوتي",         None, _STYLE, 2),
+    "rename_vc":   ("تغيير اسم الروم الصوتي", None, _STYLE, 2),
+    "delete_vc":   ("إزالة الروم الصوتي",     None, _STYLE, 2),
 }
 
 
@@ -32,7 +32,9 @@ def build_panel_message() -> tuple[discord.Embed, discord.File]:
     embed = discord.Embed(
         description=(
             "**لوحة التحكم بالرتب الخاصة**\n"
-            "من الأزرار بالأسفل تقدر تخصص رتبتك الخاصة."
+            "من الأزرار بالأسفل تقدر تخصص رتبتك الخاصة.\n"
+            f"الحد الأقصى لأعضاء الرتبة: **{config.MAX_ROLE_MEMBERS}** (شامل أنت).\n"
+            "*(للمشتركين فقط)*"
         ),
         color=config.EMBED_COLOR,
     )
@@ -158,30 +160,48 @@ class MembersView(discord.ui.View):
     async def _apply(self, interaction: discord.Interaction, add: bool):
         if self.target is None:
             return await interaction.response.send_message("❌ اختر شخص أول.", ephemeral=True)
-        member = interaction.guild.get_member(self.target.id)
-        if member is None:
-            return await interaction.response.send_message("❌ هذا الشخص مو موجود بالسيرفر.", ephemeral=True)
-        if member.bot:
-            return await interaction.response.send_message("❌ ما تقدر تختار بوت.", ephemeral=True)
-        if member.id == self.owner_id:
-            return await interaction.response.send_message("❌ ما تقدر تعدل على نفسك.", ephemeral=True)
 
-        has_role = self.role in member.roles
-        if add and has_role:
-            return await interaction.response.send_message(f"ℹ️ {member.mention} عنده الرتبة أصلاً.", ephemeral=True)
-        if not add and not has_role:
-            return await interaction.response.send_message(f"ℹ️ {member.mention} ما عنده الرتبة.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        send = interaction.followup.send
 
-        try:
-            if add:
-                await member.add_roles(self.role, reason=f"إضافة بواسطة مالك الرتبة {interaction.user}")
-            else:
-                await member.remove_roles(self.role, reason=f"إزالة بواسطة مالك الرتبة {interaction.user}")
-        except discord.HTTPException:
-            return await interaction.response.send_message("❌ ما قدرت أنفذ العملية.", ephemeral=True)
+        # القفل يمنع تجاوز الحد بالضغط السريع المتكرر
+        async with _locks[("members", self.owner_id)]:
+            member = interaction.guild.get_member(self.target.id)
+            if member is None:
+                return await send("❌ هذا الشخص مو موجود بالسيرفر.", ephemeral=True)
+            if member.bot:
+                return await send("❌ ما تقدر تختار بوت.", ephemeral=True)
+            if member.id == self.owner_id:
+                return await send("❌ ما تقدر تعدل على نفسك.", ephemeral=True)
+
+            has_role = self.role in member.roles
+            if add and has_role:
+                return await send(f"ℹ️ {member.mention} عنده الرتبة أصلاً.", ephemeral=True)
+            if not add and not has_role:
+                return await send(f"ℹ️ {member.mention} ما عنده الرتبة.", ephemeral=True)
+
+            if add and len(self.role.members) >= config.MAX_ROLE_MEMBERS:
+                return await send(
+                    f"❌ رتبتك وصلت الحد الأقصى ({config.MAX_ROLE_MEMBERS} أشخاص شامل أنت). أزل أحدهم أول.",
+                    ephemeral=True,
+                )
+
+            try:
+                if add:
+                    await member.add_roles(self.role, reason=f"إضافة بواسطة مالك الرتبة {interaction.user}")
+                else:
+                    await member.remove_roles(self.role, reason=f"إزالة بواسطة مالك الرتبة {interaction.user}")
+            except discord.HTTPException:
+                return await send("❌ ما قدرت أنفذ العملية.", ephemeral=True)
+
+            # ننتظر الكاش يتحدث عشان العدّاد يكون صحيح للضغطة اللي بعدها
+            for _ in range(10):
+                if (self.role in member.roles) == add:
+                    break
+                await asyncio.sleep(0.3)
 
         verb = "تمت إضافة" if add else "تمت إزالة"
-        await interaction.response.send_message(f"✅ {verb} {member.mention} {'إلى' if add else 'من'} رتبتك.", ephemeral=True)
+        await send(f"✅ {verb} {member.mention} {'إلى' if add else 'من'} رتبتك.", ephemeral=True)
 
     @discord.ui.button(label="إضافة", style=discord.ButtonStyle.secondary, row=1)
     async def add_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -209,18 +229,6 @@ async def handle_duration(interaction, sub, role):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-_CUSTOM_EMOJI = re.compile(r"<a?:\w+:(\d+)>")
-
-
-async def _download(url: str):
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                return await resp.read() if resp.status == 200 else None
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return None
-
-
 # ---------------------------------------------------------------- 4) add icon
 async def handle_add_icon(interaction, sub, role):
     if "ROLE_ICONS" not in interaction.guild.features:
@@ -228,7 +236,7 @@ async def handle_add_icon(interaction, sub, role):
             "❌ أيقونات الرتب تحتاج السيرفر يوصل Boost Level 2.", ephemeral=True
         )
     await interaction.response.send_message(
-        "📎 ارسل **صورة** (PNG أو JPG بحجم أقل من 256KB) أو **إيموجي** (عادي أو من أي سيرفر) بهالروم خلال 60 ثانية.",
+        "📎 ارسل **صورة** (PNG أو JPG بحجم أقل من 256KB) أو **إيموجي** عادي بهالروم خلال 60 ثانية.",
         ephemeral=True,
     )
 
@@ -255,18 +263,8 @@ async def handle_add_icon(interaction, sub, role):
             error, icon = None, await att.read()
     else:
         text = msg.content.strip()
-        custom = _CUSTOM_EMOJI.fullmatch(text)
         if emoji_lib.is_emoji(text):
             error, icon = None, text
-        elif custom:
-            # إيموجي من أي سيرفر: نحوله لصورة ونحطه كأيقونة
-            data = await _download(f"https://cdn.discordapp.com/emojis/{custom.group(1)}.png?size=128")
-            if data is None:
-                error = "❌ ما قدرت أحمّل هذا الإيموجي."
-            elif len(data) > config.MAX_ICON_BYTES:
-                error = "❌ حجم الإيموجي أكبر من 256KB."
-            else:
-                error, icon = None, data
         else:
             error = "❌ ارسل صورة أو إيموجي واحد فقط."
 
@@ -297,29 +295,37 @@ def _get_voice(guild: discord.Guild, sub):
 
 async def handle_create_vc(interaction, sub, role):
     guild = interaction.guild
-    existing = _get_voice(guild, sub)
-    if existing:
-        return await interaction.response.send_message(f"ℹ️ عندك روم صوتي بالفعل: {existing.mention}", ephemeral=True)
-
     await interaction.response.defer(ephemeral=True)
-    owner = guild.get_member(interaction.user.id)
-    overwrites = {
-        guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=False),
-        role: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, stream=True),
-        owner: discord.PermissionOverwrite(
-            view_channel=True, connect=True, speak=True, stream=True,
-            mute_members=True, deafen_members=True, move_members=True,
-        ),
-        guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True),
-    }
-    category = guild.get_channel(config.VOICE_CATEGORY_ID) if config.VOICE_CATEGORY_ID else None
-    vc = await guild.create_voice_channel(
-        name=f"🔊 {role.name}"[:100],
-        category=category if isinstance(category, discord.CategoryChannel) else None,
-        overwrites=overwrites,
-        reason=f"روم صوتي خاص لـ {interaction.user}",
-    )
-    await interaction.client.db.set_voice(interaction.user.id, vc.id)
+
+    # القفل + إعادة قراءة السجل يمنعون إنشاء روم مكرر بالضغط السريع
+    async with _locks[("vc", interaction.user.id)]:
+        fresh = await interaction.client.db.get(interaction.user.id)
+        if fresh is None:
+            return await interaction.followup.send("❌ ما عندك اشتراك فعال.", ephemeral=True)
+        existing = _get_voice(guild, fresh)
+        if existing:
+            return await interaction.followup.send(
+                f"ℹ️ عندك روم صوتي بالفعل: {existing.mention}", ephemeral=True
+            )
+
+        owner = interaction.user  # Member داخل السيرفر، وما يرجع None
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=False),
+            role: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, stream=True),
+            owner: discord.PermissionOverwrite(
+                view_channel=True, connect=True, speak=True, stream=True,
+                mute_members=True, deafen_members=True, move_members=True,
+            ),
+            guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True),
+        }
+        category = guild.get_channel(config.VOICE_CATEGORY_ID) if config.VOICE_CATEGORY_ID else None
+        vc = await guild.create_voice_channel(
+            name=f"🔊 {role.name}"[:100],
+            category=category if isinstance(category, discord.CategoryChannel) else None,
+            overwrites=overwrites,
+            reason=f"روم صوتي خاص لـ {interaction.user}",
+        )
+        await interaction.client.db.set_voice(interaction.user.id, vc.id)
     await interaction.followup.send(f"✅ تم إنشاء الروم الصوتي: {vc.mention}", ephemeral=True)
 
 
